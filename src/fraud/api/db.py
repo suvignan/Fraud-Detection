@@ -83,7 +83,7 @@ class PredictionLog(Base):
     guardrail: Mapped[str | None] = mapped_column(Text)            # the rule that sent it to review, if any
     true_label: Mapped[int | None] = mapped_column(SmallInteger)  # "| None" = may be empty (filled later)
     # Drift monitoring (Model Drift Day 11; the drift repo's src/drift/db.py adds these columns to existing tables):
-    traffic: Mapped[str] = mapped_column(Text, server_default="live")   # live | replay: replays never mix with real rows
+    traffic: Mapped[str] = mapped_column(Text, server_default="live")  # live | replay: never mixed with real rows
     label_arrived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # when true_label became known
 
 
