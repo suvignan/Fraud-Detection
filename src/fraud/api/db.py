@@ -16,11 +16,13 @@ from sqlalchemy import (
     Double,
     Index,
     Integer,
+    MetaData,
     SmallInteger,
     String,
     Text,
     create_engine,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -31,8 +33,12 @@ logger = get_logger(__name__)
 load_dotenv()
 
 
+SCHEMA = "fraud"     # this project's own schema in the shared Neon database (tickets, recsys, drift have theirs)
+
+
 class Base(DeclarativeBase):
-    """Every table class inherits from this; Base.metadata knows all of them."""
+    """Every table class inherits from this; Base.metadata knows all of them, all in schema `fraud`."""
+    metadata = MetaData(schema=SCHEMA)
 
 
 class CardStats(Base):
@@ -76,6 +82,9 @@ class PredictionLog(Base):
     decision: Mapped[str] = mapped_column(Text)
     guardrail: Mapped[str | None] = mapped_column(Text)            # the rule that sent it to review, if any
     true_label: Mapped[int | None] = mapped_column(SmallInteger)  # "| None" = may be empty (filled later)
+    # Drift monitoring (Model Drift Day 11; the drift repo's src/drift/db.py adds these columns to existing tables):
+    traffic: Mapped[str] = mapped_column(Text, server_default="live")   # live | replay: replays never mix with real rows
+    label_arrived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # when true_label became known
 
 
 def get_engine():
@@ -88,7 +97,9 @@ def get_engine():
 
 
 def create_tables(engine) -> None:
-    """Create every table defined above that doesn't exist yet. Safe to repeat."""
+    """Create the schema and every table defined above that doesn't exist yet. Safe to repeat."""
+    with engine.begin() as conn:
+        conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{SCHEMA}"'))
     Base.metadata.create_all(engine)
     logger.info("Tables ready: %s", ", ".join(Base.metadata.tables))
 

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from sqlalchemy.orm import Session
 from xgboost import XGBClassifier
 
@@ -74,6 +74,12 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(f"HISTORY_BACKEND must be 'file' or 'neon', got '{backend}'")
     logger.info("History backend: %s", backend)
 
+    # Replays (Model Drift Day 11) may mark their rows traffic='replay' with the header X-Replay: 1, but ONLY when
+    # the server itself was started with ALLOW_REPLAY=1. It is never set on Render, so a public request can't.
+    app.state.allow_replay = os.environ.get("ALLOW_REPLAY") == "1"
+    if app.state.allow_replay:
+        logger.warning("ALLOW_REPLAY=1: requests with X-Replay: 1 are logged as replay (never in production)")
+
     logger.info("Model loaded: version %s, cutoff %.2f", app.state.model_version, app.state.cutoff)
     yield  # setup done -> serve requests (anything after this line would run at shutdown)
 
@@ -87,8 +93,15 @@ def health() -> dict:
     return {"status": "ok", "model_version": app.state.model_version}
 
 
+def traffic_of(request: Request) -> str:
+    """'replay' only if the server allows replays AND the request asks for it; everything else is 'live'."""
+    if getattr(request.app.state, "allow_replay", False) and request.headers.get("X-Replay") == "1":
+        return "replay"
+    return "live"
+
+
 @app.post("/predict", response_model=PredictionResponse)
-def predict(txn: TransactionRequest) -> PredictionResponse:
+def predict(txn: TransactionRequest, request: Request) -> PredictionResponse:
     """Score one transaction: features -> fraud score -> decision at the cutoff -> reasons."""
     X = build_model_input(txn, app.state.history, app.state.window, app.state.spec)
     score = float(app.state.model.predict_proba(X)[0, 1])          # 6. [row 0, fraud column]
@@ -107,14 +120,17 @@ def predict(txn: TransactionRequest) -> PredictionResponse:
         guardrail=rule[0] if decision == "review" else None,
     )
     if app.state.engine is not None:                                # Neon mode: log + remember this transaction
-        record_prediction(app.state.engine, txn, X, response, app.state.window)
+        record_prediction(app.state.engine, txn, X, response, app.state.window, traffic_of(request), score)
     return response
 
 
 def record_prediction(
-    engine, txn: TransactionRequest, X: pd.DataFrame, response: PredictionResponse, window: str
+    engine, txn: TransactionRequest, X: pd.DataFrame, response: PredictionResponse, window: str, traffic: str = "live",
+    score: float | None = None,
 ) -> None:
-    """One database transaction: the prediction goes in the log AND the purchase updates the card's totals."""
+    """One database transaction: the prediction goes in the log AND the purchase updates the card's totals.
+    score: the model's EXACT score. The response rounds it to 4 decimals for people; the log must not, because
+    score drift is measured in val-decile bins as narrow as 0.0003 (Model Drift Day 11: rounding alone gave red)."""
     key = card_key(txn.cc_num)
     features = {name: (None if pd.isna(value) else value if isinstance(value, str) else float(value))
                 for name, value in X.iloc[0].items()}           # JSON has no NaN -> empty values become null
@@ -122,6 +138,8 @@ def record_prediction(
         session.add(PredictionLog(
             model_version=response.model_version, card_key=key, txn_time=txn.trans_date_trans_time,
             amt=txn.amt, category=txn.category, features=features,
-            score=response.fraud_score, decision=response.decision, guardrail=response.guardrail,
+            score=response.fraud_score if score is None else score,
+            decision=response.decision, guardrail=response.guardrail,
+            traffic=traffic,
         ))
         add_to_card_state(session, key, txn.trans_date_trans_time, txn.amt, window)
