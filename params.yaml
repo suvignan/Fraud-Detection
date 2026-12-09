@@ -83,3 +83,24 @@ artifacts:
 
 mlflow:
   experiment: fraud-detection   # runs are grouped under this name (local or DagsHub)
+
+# Champion vs challenger. Written and committed BEFORE any challenger existed (Model Drift Day 13).
+# Power (scripts/holdout_power.py, champion scores, labels matured by 2021-02-15):
+#   weeks  frauds  single ±  unpaired diff ±  paired diff ± (stand-in: champion at half its trees)
+#     4     349     0.022        0.032           0.0033
+#     8     607     0.018        0.025           0.0023
+#    12     989     0.014        0.020           0.0020
+# A real retrain is less correlated with the champion than the stand-in, so the true paired width lies between
+# the paired and unpaired columns.
+challenger_gate:
+  holdout_weeks: 8              # newest matured weeks; 4 weeks = 349 frauds (too noisy), 12 reaches back to September (stale)
+  val_weeks: 8                  # just before the holdout: early stopping + the challenger's own threshold (~1,000 alerts)
+  capacity_alert_rate: 0.0064   # analysts' workload = the champion's val alert rate (0.641%); both models judged at this rate
+  min_pr_auc_gain: 0.005        # point estimate challenger - champion >= this: ~2x the paired noise, so a swap must earn its cost
+  max_pr_auc_loss_ci: 0.005     # lower 95% bound of the paired difference >= -this: never promote a model that may be worse
+  max_recall_drop_at_capacity: 0.01   # at the same workload the challenger may not catch fewer frauds than this
+  max_segment_recall_drop: 0.05 # per category with >= segment_min_frauds holdout frauds: no hidden loss in one segment
+  segment_min_frauds: 50        # recall ~0.88 on 50 frauds already moves +-0.09 by luck; fewer is noise
+  canary_val_pr_auc: 0.9400697537633946   # the champion's val PR-AUC, unrounded (reports/metrics.json shows 0.9401)
+  canary_tolerance: 1.0e-6      # rescoring must reproduce it: otherwise the environment changed and the comparison is void
+  bootstrap_n: 1000             # paired bootstrap resamples (seed 42)
