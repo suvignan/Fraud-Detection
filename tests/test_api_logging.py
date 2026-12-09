@@ -61,3 +61,25 @@ def test_only_an_allowed_replay_is_marked_replay(allow_replay, headers, expected
     from fraud.api.main import traffic_of
 
     assert traffic_of(fake_request(allow_replay, headers)) == expected
+
+
+@pytest.mark.skipif(not all(p.exists() for p in LOCAL_DATA), reason="needs the model and the file history store")
+def test_failed_log_write_is_counted_on_health(monkeypatch):
+    """Model Drift Day 12: a log write that fails must show up on /health, or drift runs on a biased sample unseen."""
+    from fastapi.testclient import TestClient
+
+    from fraud.api import main
+
+    def broken(*args, **kwargs):
+        raise ConnectionError("Neon unreachable")
+
+    monkeypatch.setenv("HISTORY_BACKEND", "file")
+    monkeypatch.setattr(main, "record_prediction", broken)
+    with TestClient(main.app, raise_server_exceptions=False) as client:
+        main.app.state.engine = object()               # pretend Neon is on, so the log call happens
+        client.post("/predict", json=VALID)
+        main.app.state.engine = None
+        health = client.get("/health").json()
+        version = client.get("/version").json()
+    assert (health["log_writes"], health["log_write_failures"]) == (1, 1)
+    assert version["model_version"] == health["model_version"]

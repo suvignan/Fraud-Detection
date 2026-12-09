@@ -80,6 +80,11 @@ async def lifespan(app: FastAPI):
     if app.state.allow_replay:
         logger.warning("ALLOW_REPLAY=1: requests with X-Replay: 1 are logged as replay (never in production)")
 
+    # Monitoring the monitor's input (Model Drift Day 12): every failed log write is counted and shown on /health.
+    # The drift job treats more than 1% failed as a data contract failure: its numbers would be on a biased sample.
+    app.state.log_writes = 0
+    app.state.log_write_failures = 0
+
     logger.info("Model loaded: version %s, cutoff %.2f", app.state.model_version, app.state.cutoff)
     yield  # setup done -> serve requests (anything after this line would run at shutdown)
 
@@ -89,8 +94,16 @@ app = FastAPI(title="Fraud Detection API", lifespan=lifespan)
 
 @app.get("/health")
 def health() -> dict:
-    """Load balancers ping this to check the API is alive before sending traffic."""
-    return {"status": "ok", "model_version": app.state.model_version}
+    """Load balancers ping this to check the API is alive before sending traffic. The counters run since startup."""
+    return {"status": "ok", "model_version": app.state.model_version,
+            "log_writes": getattr(app.state, "log_writes", 0),
+            "log_write_failures": getattr(app.state, "log_write_failures", 0)}
+
+
+@app.get("/version")
+def version() -> dict:
+    """Which model is serving: the drift job checks it against the hash its profiles were built for."""
+    return {"model_version": app.state.model_version, "git_commit": os.environ.get("RENDER_GIT_COMMIT", "unknown")}
 
 
 def traffic_of(request: Request) -> str:
@@ -120,7 +133,12 @@ def predict(txn: TransactionRequest, request: Request) -> PredictionResponse:
         guardrail=rule[0] if decision == "review" else None,
     )
     if app.state.engine is not None:                                # Neon mode: log + remember this transaction
-        record_prediction(app.state.engine, txn, X, response, app.state.window, traffic_of(request), score)
+        app.state.log_writes += 1
+        try:
+            record_prediction(app.state.engine, txn, X, response, app.state.window, traffic_of(request), score)
+        except Exception:
+            app.state.log_write_failures += 1                          # counted, then the request fails as before
+            raise
     return response
 
 
