@@ -12,3 +12,4 @@ PyYAML==6.0.3
 python-dotenv==1.2.4
 SQLAlchemy==2.1.4
 psycopg[binary]==3.3.6
+mlflow-skinny==3.17.1        # only used when MODEL_URI is set (serve a registry alias, Day 13)

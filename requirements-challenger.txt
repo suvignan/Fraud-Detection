@@ -1,0 +1,17 @@
+# The challenger workflow (Model Drift Day 13): train, compare, promote. EXACT versions of the environment that trained
+# the champion: the gate's canary (rescore the champion's val, |diff| <= 1e-6) fails if any of these drift.
+numpy==2.5.3
+pandas==3.0.6
+scipy==1.18.1
+scikit-learn==1.9.1
+xgboost==3.4.1
+pyarrow==25.0.1
+PyYAML==6.0.3
+python-dotenv==1.2.4
+mlflow-skinny==3.17.1      # log, register, alias (no tracking server needed: DagsHub is the server)
+SQLAlchemy==2.1.4          # drift.model_decisions (the drift package's ORM)
+psycopg[binary]==3.3.6
+resend==2.55.1
+httpx==0.28.1
+dvc==3.67.1                # pull the raw data from DagsHub
+dvc-s3==3.3.0

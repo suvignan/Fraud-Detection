@@ -1,0 +1,125 @@
+# Champion vs challenger (Model Drift Day 13). Started by the drift job (label layer red 2 windows in a row) or by hand.
+# train-and-compare: train at the simulated as_of -> judge with the gate in params.yaml -> record + email.
+# promote: ONLY if the gate passed, and only after a human approves (environment "production" has required reviewers).
+# Secrets: MLFLOW_TRACKING_URI / USERNAME / PASSWORD (DagsHub; the password also reads DVC), DRIFT_DATABASE_URL (the
+# drift_job login), RESEND_API_KEY, ALERT_FROM, ALERT_TO, RENDER_DEPLOY_HOOK (restarts the public service).
+name: Challenger
+
+on:
+  workflow_dispatch:
+    inputs:
+      as_of:
+        description: "YYYY-MM-DD: only labels that had arrived by then are visible"
+        required: true
+      trigger_report_id:
+        description: "drift.reports id that asked for it (empty = by hand)"
+        required: false
+        default: ""
+      scenario:
+        description: "none = real data; D = drill 2 (synthetic daytime fraud, registered model fraud-drill only)"
+        required: false
+        default: "none"
+
+concurrency:
+  group: challenger
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read                       # read who approved the deployment
+
+env:
+  MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+  MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+  MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+  DRIFT_JOB_URL: ${{ secrets.DRIFT_DATABASE_URL }}
+  RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+  ALERT_FROM: ${{ secrets.ALERT_FROM }}
+  ALERT_TO: ${{ secrets.ALERT_TO }}
+  DRIFT_SPEC: model-drift/config/monitoring_spec_fraud.yaml     # the label delay: one source of truth
+  AS_OF: ${{ inputs.as_of }}                                    # inputs pass through env, never pasted into scripts
+  SCENARIO: ${{ inputs.scenario }}
+  TRIGGER_REPORT_ID: ${{ inputs.trigger_report_id }}
+  NAME: ${{ inputs.scenario == 'D' && 'fraud-drill' || 'fraud' }}
+  MLFLOW_DISABLE_AGENT_HINT: "1"
+
+jobs:
+  train-and-compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      decision: ${{ steps.compare.outputs.decision }}
+      decision_id: ${{ steps.compare.outputs.decision_id }}
+      version: ${{ steps.compare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0                # the gate's commit comes from git history
+      - uses: actions/checkout@v5
+        with:
+          repository: suvignan/Model_Drift
+          path: model-drift
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13.5"
+          cache: pip
+      - name: Install (exact versions: the canary depends on them)
+        run: |
+          pip install -r requirements-challenger.txt
+          pip install --no-deps -e . -e ./model-drift
+      - name: Pull the raw data, rebuild the features (same pipeline steps as the champion)
+        run: |
+          dvc remote modify origin --local access_key_id "$MLFLOW_TRACKING_PASSWORD"
+          dvc remote modify origin --local secret_access_key "$MLFLOW_TRACKING_PASSWORD"
+          dvc pull data/raw.dvc
+          python -m fraud.components.data_ingestion
+          python -m fraud.components.data_validation
+          python -m fraud.components.feature_engineering
+      - name: Train the challenger
+        run: python scripts/train_challenger.py --as-of "$AS_OF" --scenario "$SCENARIO" --trigger-report-id "$TRIGGER_REPORT_ID"
+      - name: Judge it with the gate (records the decision, emails the result)
+        id: compare
+        run: |
+          ARGS=""
+          if [ -n "$TRIGGER_REPORT_ID" ]; then ARGS="--trigger-report-id $TRIGGER_REPORT_ID"; fi
+          python scripts/compare_challenger.py --as-of "$AS_OF" --name "$NAME" --send $ARGS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-report
+          path: reports/challenger/
+
+  promote:
+    needs: train-and-compare
+    if: needs.train-and-compare.outputs.decision == 'awaiting_approval'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production           # Settings > Environments > production > Required reviewers: the run waits here
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: suvignan/Model_Drift
+          path: model-drift
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13.5"
+          cache: pip
+      - name: Install
+        run: |
+          pip install -r requirements-challenger.txt
+          pip install --no-deps -e . -e ./model-drift
+      - name: Who approved
+        id: approver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          WHO=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" --jq '.[-1].user.login')
+          echo "login=${WHO:-$GITHUB_ACTOR}" >> "$GITHUB_OUTPUT"
+      - name: Move the alias (the profiles move with the model)
+        env:
+          DECISION_ID: ${{ needs.train-and-compare.outputs.decision_id }}
+          APPROVED_BY: ${{ steps.approver.outputs.login }}
+          # the drill's model never restarts the public service: it is served by a local container
+          RENDER_DEPLOY_HOOK: ${{ inputs.scenario != 'D' && secrets.RENDER_DEPLOY_HOOK || '' }}
+        run: python scripts/promotion.py promote --name "$NAME" --decision-id "$DECISION_ID" --approved-by "$APPROVED_BY" --send

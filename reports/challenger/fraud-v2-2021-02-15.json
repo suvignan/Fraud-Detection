@@ -1,0 +1,124 @@
+{
+ "decision_id": 1,
+ "decision": "rejected",
+ "reason": "min_pr_auc_gain: +0.0009 vs limit +0.0050",
+ "model_name": "fraud",
+ "champion_version": "1",
+ "challenger_version": "2",
+ "as_of": "2021-02-15",
+ "gate_commit": "42dd5a126f3d8f45fe2942be642db75112ba752b",
+ "gate": {
+  "holdout_weeks": 8,
+  "val_weeks": 8,
+  "capacity_alert_rate": 0.0064,
+  "min_pr_auc_gain": 0.005,
+  "max_pr_auc_loss_ci": 0.005,
+  "max_recall_drop_at_capacity": 0.01,
+  "max_segment_recall_drop": 0.05,
+  "segment_min_frauds": 50,
+  "canary_val_pr_auc": 0.9400697537633946,
+  "canary_tolerance": 1e-06,
+  "bootstrap_n": 1000
+ },
+ "metrics": {
+  "holdout_rows": 166731,
+  "holdout_frauds": 607,
+  "holdout_start": "2020-10-22 00:00:00",
+  "holdout_end": "2020-12-17 00:00:00",
+  "pr_auc": {
+   "champion": 0.909279675972351,
+   "challenger": 0.910166331511953,
+   "diff": 0.0008866555396019882,
+   "ci": [
+    -0.005831633324200036,
+    0.008322601873196382
+   ]
+  },
+  "threshold_at_capacity": {
+   "champion": 0.901235818862915,
+   "challenger": 0.8103254437446594
+  },
+  "holdout_alert_rate": {
+   "champion": 0.004438286821286983,
+   "challenger": 0.004978078461713779
+  },
+  "recall_at_capacity": {
+   "champion": 0.886326194398682,
+   "challenger": 0.899505766062603
+  },
+  "segments": [
+   {
+    "category": "gas_transport",
+    "frauds": 56,
+    "champion": 0.9821428571428571,
+    "challenger": 0.9642857142857143,
+    "drop": 0.017857142857142794
+   },
+   {
+    "category": "grocery_pos",
+    "frauds": 153,
+    "champion": 1.0,
+    "challenger": 1.0,
+    "drop": 0.0
+   },
+   {
+    "category": "misc_net",
+    "frauds": 74,
+    "champion": 0.9459459459459459,
+    "challenger": 0.972972972972973,
+    "drop": -0.027027027027027084
+   },
+   {
+    "category": "shopping_net",
+    "frauds": 153,
+    "champion": 0.9411764705882353,
+    "challenger": 0.9607843137254902,
+    "drop": -0.019607843137254943
+   },
+   {
+    "category": "shopping_pos",
+    "frauds": 60,
+    "champion": 0.9166666666666666,
+    "challenger": 0.9333333333333333,
+    "drop": -0.01666666666666672
+   }
+  ]
+ },
+ "gate_results": [
+  {
+   "rule": "canary",
+   "pass": true,
+   "recorded": 0.9400697537633946,
+   "reproduced": 0.9400697537633946
+  },
+  {
+   "rule": "same_features",
+   "pass": true
+  },
+  {
+   "rule": "min_pr_auc_gain",
+   "pass": false,
+   "value": 0.0008866555396019882,
+   "limit": 0.005
+  },
+  {
+   "rule": "max_pr_auc_loss_ci",
+   "pass": false,
+   "value": -0.005831633324200036,
+   "limit": -0.005
+  },
+  {
+   "rule": "max_recall_drop_at_capacity",
+   "pass": true,
+   "value": -0.01317957166392103,
+   "limit": 0.01
+  },
+  {
+   "rule": "max_segment_recall_drop",
+   "pass": true,
+   "value": 0.017857142857142794,
+   "limit": 0.05,
+   "segment": "gas_transport"
+  }
+ ]
+}

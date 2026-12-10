@@ -117,27 +117,244 @@ Invalid input is rejected with HTTP 422 before it reaches the model.
 
 ## Architecture
 
+The system has two halves that never run at the same time: an **offline** half that turns raw CSVs into three small model files, and an **online** half that loads those files once and scores transactions in real time. They are joined by **one shared feature module**, so the API computes features exactly the way training did.
+
+### 1. System overview
+
+```mermaid
+flowchart TB
+    CLIENT(["🏦 Client<br/>bank / card network"])
+
+    subgraph OFFLINE["🧪 OFFLINE · Training  (dvc repro)"]
+        direction LR
+        RAW[("Raw CSVs<br/>1.85 M transactions")]
+        PIPE["DVC pipeline<br/>6 stages"]
+        MLF["📈 MLflow on DagsHub<br/>params · metrics · runs"]
+        ARTS[["📦 model.json<br/>feature_spec.json<br/>guardrails.json"]]
+        RAW --> PIPE --> ARTS
+        PIPE -. "logs every run" .-> MLF
+    end
+
+    SHARED{{"🔁 Shared code<br/>build_features.py<br/>guardrails.py"}}
+
+    subgraph SHIP["🚢 SHIP"]
+        direction LR
+        GIT["GitHub repo"]
+        CI["⚙️ GitHub Actions<br/>ruff + pytest"]
+        GIT -- "every push" --> CI
+    end
+
+    subgraph ONLINE["☁️ ONLINE · Render · US East"]
+        direction LR
+        IMG["🐳 Docker image<br/>non-root · model baked in"]
+        API["⚡ FastAPI<br/>/predict · /health"]
+        IMG --> API
+    end
+
+    subgraph NEON["🐘 Neon Postgres · US East"]
+        direction TB
+        CS[("card_stats")]
+        RT[("recent_transactions")]
+        PL[("prediction_log")]
+    end
+
+    ARTS -- "committed" --> GIT
+    GIT -- "auto-build Dockerfile" --> IMG
+    SHARED -. "same recipes" .-> PIPE
+    SHARED -. "same recipes" .-> API
+
+    CLIENT -- "POST /predict" --> API
+    API -- "score · decision · reasons" --> CLIENT
+    API <-->|card history| CS
+    API <-->|last 24 h| RT
+    API -- "audit log" --> PL
+
+    classDef client fill:#F1F5F9,stroke:#475569,stroke-width:2px,color:#0F172A
+    classDef data fill:#E0F2FE,stroke:#0284C7,stroke-width:2px,color:#0C4A6E
+    classDef step fill:#EDE9FE,stroke:#7C3AED,stroke-width:2px,color:#2E1065
+    classDef artifact fill:#FEF3C7,stroke:#D97706,stroke-width:2px,color:#78350F
+    classDef serve fill:#DCFCE7,stroke:#16A34A,stroke-width:2px,color:#14532D
+    classDef db fill:#E0E7FF,stroke:#4F46E5,stroke-width:2px,color:#1E1B4B
+    classDef shared fill:#FCE7F3,stroke:#DB2777,stroke-width:3px,color:#831843
+
+    class CLIENT client
+    class RAW data
+    class PIPE,MLF,GIT,CI step
+    class ARTS artifact
+    class IMG,API serve
+    class CS,RT,PL db
+    class SHARED shared
 ```
-TRAINING  (dvc repro, every run tracked in MLflow on DagsHub)
 
- raw CSVs ─► ingest ─► validate ─► features ─► time split ─► train ─► evaluate
-                       (data        │                         │         │
-                        contract)   ▼                         ▼         ▼
-                            feature_spec.json            model.json   metrics.json
-                                                                       guardrails.json
-                                                         (quality gate: val PR-AUC ≥ 0.90)
+### 2. Training pipeline (DVC stages)
 
-SERVING  (FastAPI in Docker on Render, in the same US East region as Neon)
+DVC re-runs a stage only when one of its inputs (data, code or a `params.yaml` value) changes. Every stage reads its settings from `params.yaml`, so no decision is hard-coded.
 
- transaction
-   ─► schema check (422 if invalid)
-   ─► card state from Neon: running totals + last 24 h
-      (card number stored only as an HMAC key)
-   ─► the SAME feature recipes as training
-   ─► XGBoost score
-   ─► decision: flag > review (guardrail) > approve
-   ─► reason codes from SHAP
-   ─► written to prediction_log
+```mermaid
+flowchart LR
+    RAW[("fraudTrain.csv<br/>fraudTest.csv")]
+    SCHEMA[/"config/schema.yaml<br/>data contract"/]
+
+    ING["① ingest<br/>CSV → Parquet"]
+    VAL["② validate<br/>columns · types · ranges"]
+    FEAT["③ features<br/>9 model inputs<br/>past-only card history"]
+    SPLIT["④ split<br/>by TIME<br/>cut 2020-03-21"]
+    TRAIN["⑤ train<br/>XGBoost · 86 trees"]
+    EVAL["⑥ evaluate<br/>val + test"]
+
+    VREP>"validation_report.json"]
+    SPEC[["feature_spec.json"]]
+    SETS[("train · val · test<br/>.parquet")]
+    MODEL[["model.json"]]
+    GUARD[["guardrails.json"]]
+    METRICS>"metrics.json"]
+
+    GATE{"val PR-AUC<br/>≥ 0.90 ?"}
+    PASS(["✅ model accepted"])
+    FAIL(["❌ run fails<br/>model not shipped"])
+
+    RAW --> ING --> VAL
+    SCHEMA --> VAL
+    VAL --> VREP --> FEAT
+    ING -- "parquet" --> FEAT
+    FEAT --> SPEC
+    FEAT --> SPLIT --> SETS --> TRAIN
+    SPEC --> TRAIN
+    TRAIN --> MODEL
+    TRAIN --> GUARD
+    MODEL --> EVAL
+    GUARD --> EVAL
+    SETS --> EVAL
+    EVAL --> METRICS
+    EVAL --> GATE
+    GATE -- "yes" --> PASS
+    GATE -- "no" --> FAIL
+
+    classDef data fill:#E0F2FE,stroke:#0284C7,stroke-width:2px,color:#0C4A6E
+    classDef step fill:#EDE9FE,stroke:#7C3AED,stroke-width:2px,color:#2E1065
+    classDef artifact fill:#FEF3C7,stroke:#D97706,stroke-width:2px,color:#78350F
+    classDef report fill:#F1F5F9,stroke:#64748B,stroke-width:1.5px,color:#0F172A
+    classDef gate fill:#FFF7ED,stroke:#EA580C,stroke-width:3px,color:#7C2D12
+    classDef ok fill:#DCFCE7,stroke:#16A34A,stroke-width:2px,color:#14532D
+    classDef bad fill:#FEE2E2,stroke:#DC2626,stroke-width:2px,color:#7F1D1D
+
+    class RAW,SETS data
+    class SCHEMA,VREP,METRICS report
+    class ING,VAL,FEAT,SPLIT,TRAIN,EVAL step
+    class SPEC,MODEL,GUARD artifact
+    class GATE gate
+    class PASS ok
+    class FAIL bad
+```
+
+### 3. Life of one `/predict` request
+
+The model, feature spec and guardrail limits are loaded **once at startup**, not per request. Each request then makes exactly two trips to Neon: one read and one write.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as 🏦 Client
+    participant A as ⚡ FastAPI
+    participant F as 🔁 Shared features
+    participant M as 🌲 XGBoost + SHAP
+    participant N as 🐘 Neon
+
+    C->>A: POST /predict  cc_num · time · amt · category · dob
+    A->>A: Pydantic schema check
+
+    alt input is invalid
+        A-->>C: 422 Unprocessable Entity  (model never runs)
+    else input is valid
+        rect rgba(2, 132, 199, 0.10)
+            Note over A,N: READ: what did this card do BEFORE now?
+            A->>A: card_key = HMAC-SHA256(cc_num)
+            A->>N: 1 query: card_stats LEFT JOIN recent_transactions
+            N-->>A: txn_count · amt_total · last_txn_time · last-24 h times
+        end
+
+        rect rgba(124, 58, 237, 0.10)
+            Note over A,M: SCORE: same recipes as training, no skew
+            A->>F: card totals + this transaction
+            F-->>A: 9 features in feature_spec order
+            A->>M: predict_proba(X)
+            M-->>A: fraud_score
+            A->>A: check_guardrails + decide: flag / review / approve
+            A->>M: SHAP values for this row
+            M-->>A: top reason codes
+        end
+
+        rect rgba(22, 163, 74, 0.10)
+            Note over A,N: WRITE: one DB transaction, all or nothing
+            A->>N: INSERT prediction_log
+            A->>N: UPSERT card_stats  (count + 1, total + amt)
+            A->>N: INSERT recent txn, DELETE rows older than 24 h
+        end
+
+        A-->>C: 200 OK  fraud_score · decision · threshold · model_version · reason_codes
+    end
+```
+
+### 4. Decision logic
+
+The model speaks first. A guardrail can only turn an `approve` into a `review`; it never overrides a confident `flag`.
+
+```mermaid
+flowchart TD
+    S(["fraud_score from XGBoost"]) --> Q1{"score ≥ 0.90 ?"}
+    Q1 -- "yes" --> FLAG["🚩 flag<br/>send to fraud analyst"]
+    Q1 -- "no" --> Q2{"Did a guardrail fire?<br/>• amount above training max<br/>• new card and amount above $547"}
+    Q2 -- "yes" --> REV["🧑‍💼 review<br/>model can't judge this input"]
+    Q2 -- "no" --> APP["✅ approve"]
+
+    classDef start fill:#F1F5F9,stroke:#475569,stroke-width:2px,color:#0F172A
+    classDef q fill:#FFF7ED,stroke:#EA580C,stroke-width:2px,color:#7C2D12
+    classDef flag fill:#FEE2E2,stroke:#DC2626,stroke-width:3px,color:#7F1D1D
+    classDef review fill:#FEF3C7,stroke:#D97706,stroke-width:3px,color:#78350F
+    classDef approve fill:#DCFCE7,stroke:#16A34A,stroke-width:3px,color:#14532D
+
+    class S start
+    class Q1,Q2 q
+    class FLAG flag
+    class REV review
+    class APP approve
+```
+
+### 5. Data model in Neon
+
+Instead of storing every past transaction (411 MB), the API keeps **one row of running totals per card** plus only the **last 24 hours** of purchases (8.9 MB). Raw card numbers never reach the database: every table is keyed by an HMAC of the card number. The links below are logical (shared `card_key`), not enforced foreign keys.
+
+```mermaid
+erDiagram
+    card_stats ||--o{ recent_transactions : "purchases in last 24 h"
+    card_stats ||--o{ prediction_log : "every scored request"
+
+    card_stats {
+        string card_key PK "HMAC-SHA256 of card number"
+        int txn_count "purchases so far"
+        float amt_total "sum of amounts so far"
+        datetime last_txn_time "for secs_since_last"
+    }
+    recent_transactions {
+        int id PK
+        string card_key "indexed with txn_time"
+        datetime txn_time "older than 24 h is deleted"
+        float amt "CHECK amt > 0"
+    }
+    prediction_log {
+        int id PK
+        datetime created_at "server time"
+        string model_version "hash of model.json"
+        string card_key
+        datetime txn_time
+        float amt
+        string category
+        jsonb features "the exact 9 model inputs"
+        float score
+        string decision "approve, review or flag"
+        string guardrail "rule that fired, if any"
+        smallint true_label "filled later, for drift and recall"
+    }
 ```
 
 ---
@@ -249,4 +466,4 @@ docs/                     findings log, learning notes, model card
 
 ---
 
-*Dataset: Sparkov simulated transactions (Kaggle, kartik2112). Project structure inspired by the YT-MLops-Proj1 and YT-Capstone-Project repositories, adapted for Neon, DagsHub and Render instead of AWS.*
+*Dataset: Sparkov simulated transactions (Kaggle, kartik2112)

@@ -17,6 +17,7 @@ from xgboost import XGBClassifier
 from fraud.api.card_key import card_key
 from fraud.api.db import PredictionLog, create_tables, get_engine
 from fraud.api.history import FileHistoryStore, HistoryStore, NeonHistoryStore, add_to_card_state
+from fraud.api.model_source import serving_files
 from fraud.api.reasons import reason_codes
 from fraud.api.schemas import PredictionResponse, TransactionRequest
 from fraud.features.build_features import add_time_features, card_features_from_totals, make_model_input
@@ -45,21 +46,23 @@ def build_model_input(txn: TransactionRequest, history: HistoryStore, window: st
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Runs once at startup: load everything every request needs, keep it on app.state."""
+    load_dotenv()
     params = read_yaml("params.yaml")
-    model_path = Path(params["artifacts"]["model"])
+    files = serving_files(params)                    # baked, or the registry alias in MODEL_URI (Day 13)
+    model_path = files["model_path"]
 
     model = XGBClassifier()
     model.load_model(model_path)
 
     app.state.model = model
-    app.state.spec = load_json(params["artifacts"]["feature_spec"])
-    app.state.limits = load_json(params["artifacts"]["guardrails"])   # rule limits from the train split
-    app.state.cutoff = params["evaluation"]["cutoff"]
+    app.state.spec = load_json(files["spec_path"])
+    app.state.limits = load_json(files["guardrails_path"])   # rule limits from the model's own train split
+    app.state.cutoff = files["cutoff"]                       # a registry model brings its capacity threshold
+    app.state.model_source = files["source"]
     app.state.window = params["features"]["txn_window"]
     app.state.model_version = hashlib.md5(model_path.read_bytes()).hexdigest()[:12]
 
     # Which history store? Decided by .env, not by code: HISTORY_BACKEND=file (default) or neon
-    load_dotenv()
     backend = os.environ.get("HISTORY_BACKEND", "file")
     if backend == "neon":
         app.state.engine = get_engine()
@@ -85,7 +88,8 @@ async def lifespan(app: FastAPI):
     app.state.log_writes = 0
     app.state.log_write_failures = 0
 
-    logger.info("Model loaded: version %s, cutoff %.2f", app.state.model_version, app.state.cutoff)
+    logger.info("Model loaded: version %s, cutoff %.4f, from %s", app.state.model_version, app.state.cutoff,
+                app.state.model_source)
     yield  # setup done -> serve requests (anything after this line would run at shutdown)
 
 
@@ -103,7 +107,8 @@ def health() -> dict:
 @app.get("/version")
 def version() -> dict:
     """Which model is serving: the drift job checks it against the hash its profiles were built for."""
-    return {"model_version": app.state.model_version, "git_commit": os.environ.get("RENDER_GIT_COMMIT", "unknown")}
+    return {"model_version": app.state.model_version, "model_source": getattr(app.state, "model_source", "baked"),
+            "cutoff": getattr(app.state, "cutoff", None), "git_commit": os.environ.get("RENDER_GIT_COMMIT", "unknown")}
 
 
 def traffic_of(request: Request) -> str:

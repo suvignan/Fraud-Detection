@@ -1,0 +1,48 @@
+# One click back (Model Drift Day 13): alias `previous` becomes `champion` again, recorded in drift.model_decisions,
+# emailed, and the service restarted. The old model's drift profiles come back with it (they live in its registry run).
+name: Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: "registered model: fraud (public service) or fraud-drill (the drill container)"
+        required: true
+        default: "fraud"
+        type: choice
+        options: [fraud, fraud-drill]
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+      MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+      MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+      DRIFT_JOB_URL: ${{ secrets.DRIFT_DATABASE_URL }}
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      ALERT_FROM: ${{ secrets.ALERT_FROM }}
+      ALERT_TO: ${{ secrets.ALERT_TO }}
+      NAME: ${{ inputs.name }}
+      RENDER_DEPLOY_HOOK: ${{ inputs.name == 'fraud' && secrets.RENDER_DEPLOY_HOOK || '' }}
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: suvignan/Model_Drift
+          path: model-drift
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13.5"
+          cache: pip
+      - name: Install
+        run: |
+          pip install -r requirements-challenger.txt
+          pip install --no-deps -e . -e ./model-drift
+      - name: Roll back
+        run: python scripts/promotion.py rollback --name "$NAME" --by "$GITHUB_ACTOR" --send
